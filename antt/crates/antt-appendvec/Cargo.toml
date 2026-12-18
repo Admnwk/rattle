@@ -1,5 +1,6 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified: windows-sys for Windows support.
 
 # antt's append-only, fixed-capacity vectors that one thread appends to while others read: the one crate of antt's own with unsafe code that the kernel depends on (docs/parallelism.md). It also holds the code that computes SHA-256's compression function with the CPU's SHA instructions, which needs unsafe too.
 [package]
@@ -10,6 +11,10 @@ publish.workspace = true
 # libc: mmap/mprotect/munmap for the lazily committed reservation. Nothing else.
 [dependencies]
 libc.workspace = true
+
+# windows-sys: the same reservation on Windows (VirtualAlloc/VirtualFree, GetSystemInfo).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_SystemInformation"] }
 
 [lints]
 workspace = true

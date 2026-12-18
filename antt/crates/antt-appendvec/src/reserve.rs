@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified: Windows support (VirtualAlloc reservations), the system calls gathered in `os`.
 
 //! The reservation under an [`AppendVec`](crate::AppendVec): `cap` bytes of address space
 //! mapped `PROT_NONE` — committed nowhere, charged against no overcommit limit in any Linux
@@ -7,6 +8,10 @@
 //! prefix approaches the writable frontier. A too-small
 //! address-space limit (`ulimit -v`) shows HERE, at reservation, as an error the caller reports
 //! and exits on; nothing faults later on that account.
+//!
+//! On Windows the same shape is `VirtualAlloc(MEM_RESERVE, PAGE_NOACCESS)` (address space only,
+//! no commit charge), then `MEM_COMMIT` of each chunk. Commit there is always strict (charged
+//! against RAM plus the paging file), so it is the commit, not the reservation, that can fail.
 
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -58,8 +63,8 @@ impl std::fmt::Display for ReserveError {
                     f,
                     " of address space: {}{}",
                     std::io::Error::from_raw_os_error(errno),
-                    if errno == libc::ENOMEM {
-                        " — an address-space limit such as ulimit -v is the usual cause"
+                    if errno == os::NO_MEMORY {
+                        os::NO_MEMORY_HINT
                     } else {
                         ""
                     }
@@ -93,17 +98,165 @@ impl std::error::Error for ReserveError {}
 /// has a finite one: what every reservation here counts against. For a caller sizing its
 /// reservations to fit (antt's default arena under a limit).
 pub fn address_space_limit() -> Option<usize> {
-    let mut rl = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit only writes the rlimit struct passed to it; RLIMIT_AS exists on every
-    // unix this builds for.
-    let rc = unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut rl) };
-    if rc != 0 || rl.rlim_cur == libc::RLIM_INFINITY {
-        return None;
+    os::address_space_limit()
+}
+
+/// The system calls under a [`Region`], one module per platform.
+#[cfg(unix)]
+mod os {
+    use std::ptr::NonNull;
+
+    pub(super) const NO_MEMORY: i32 = libc::ENOMEM;
+    pub(super) const NO_MEMORY_HINT: &str =
+        " — an address-space limit such as ulimit -v is the usual cause";
+
+    pub(super) fn address_space_limit() -> Option<usize> {
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit only writes the rlimit struct passed to it; RLIMIT_AS exists on every
+        // unix this builds for.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut rl) };
+        if rc != 0 || rl.rlim_cur == libc::RLIM_INFINITY {
+            return None;
+        }
+        usize::try_from(rl.rlim_cur).ok()
     }
-    usize::try_from(rl.rlim_cur).ok()
+
+    /// `len` bytes (whole pages) of fresh address space: inaccessible, or readable and writable
+    /// at once when `accessible` (Miri). `Err(errno)` if refused.
+    pub(super) fn reserve(len: usize, accessible: bool) -> Result<NonNull<u8>, i32> {
+        let access = if accessible {
+            libc::PROT_READ | libc::PROT_WRITE
+        } else {
+            libc::PROT_NONE
+        };
+        // SAFETY: an anonymous private mapping at an address of the kernel's choosing, with no
+        // access rights, so touching it before ensure_writable faults (which is the point) —
+        // except under Miri, where it is accessible at once (see MIRI). It aliases nothing. The
+        // arguments are valid for mmap(2).
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                access,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(super::errno());
+        }
+        Ok(NonNull::new(p.cast::<u8>()).expect("mmap returned null without MAP_FAILED"))
+    }
+
+    /// Make `[at, at + len)` readable and writable. `Err(errno)` if the system will not commit it.
+    ///
+    /// # Safety
+    /// The range lies inside one reservation made by [`reserve`] and is page-aligned at both ends.
+    pub(super) unsafe fn commit(at: *mut u8, len: usize) -> Result<(), i32> {
+        // SAFETY: by the caller's contract; making our own anonymous pages accessible affects no
+        // other memory.
+        let r = unsafe { libc::mprotect(at.cast(), len, libc::PROT_READ | libc::PROT_WRITE) };
+        if r != 0 { Err(super::errno()) } else { Ok(()) }
+    }
+
+    /// Give back a whole reservation.
+    ///
+    /// # Safety
+    /// `start`/`len` are exactly what [`reserve`] returned and was asked for, released once.
+    pub(super) unsafe fn release(start: *mut u8, len: usize) {
+        // SAFETY: by the caller's contract.
+        let r = unsafe { libc::munmap(start.cast(), len) };
+        debug_assert_eq!(r, 0, "munmap failed: errno {}", super::errno());
+    }
+
+    pub(super) fn page_size() -> usize {
+        // SAFETY: sysconf has no preconditions.
+        let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(p).ok().filter(|&p| p > 0).unwrap_or(4096)
+    }
+}
+
+/// The system calls under a [`Region`], one module per platform.
+#[cfg(windows)]
+mod os {
+    use std::ptr::NonNull;
+    use windows_sys::Win32::Foundation::ERROR_COMMITMENT_LIMIT;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree,
+    };
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+
+    /// What a refused commit reports (`GetLastError`): the system commit limit was reached.
+    pub(super) const NO_MEMORY: i32 = ERROR_COMMITMENT_LIMIT as i32;
+    pub(super) const NO_MEMORY_HINT: &str =
+        " — the system's commit limit (RAM plus the paging file) is the usual cause";
+
+    /// Windows has no per-process address-space limit like `RLIMIT_AS` (a job object's memory
+    /// limit counts commit, not reservations), so there is never one to size reservations to.
+    pub(super) fn address_space_limit() -> Option<usize> {
+        None
+    }
+
+    /// `len` bytes (whole pages) of fresh address space, reserved but not committed: touching it
+    /// faults until [`commit`]. When `accessible` (Miri) it is committed at once.
+    /// `Err(GetLastError())` if refused.
+    pub(super) fn reserve(len: usize, accessible: bool) -> Result<NonNull<u8>, i32> {
+        let (kind, protect) = if accessible {
+            (MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } else {
+            (MEM_RESERVE, PAGE_NOACCESS)
+        };
+        // SAFETY: a fresh region at an address of the system's choosing (lpAddress null), aligned
+        // to the allocation granularity; it aliases nothing. VirtualAlloc returns null on
+        // failure, with GetLastError set.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), len, kind, protect) };
+        NonNull::new(p.cast::<u8>()).ok_or_else(super::errno)
+    }
+
+    /// Commit `[at, at + len)` readable and writable. `Err(GetLastError())` if the system will
+    /// not commit it.
+    ///
+    /// # Safety
+    /// The range lies inside one reservation made by [`reserve`] and is page-aligned at both ends.
+    pub(super) unsafe fn commit(at: *mut u8, len: usize) -> Result<(), i32> {
+        // SAFETY: by the caller's contract; committing our own reserved pages affects no other
+        // memory.
+        let p = unsafe { VirtualAlloc(at.cast(), len, MEM_COMMIT, PAGE_READWRITE) };
+        if p.is_null() {
+            Err(super::errno())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Give back a whole reservation.
+    ///
+    /// # Safety
+    /// `start` is exactly what [`reserve`] returned, released once.
+    pub(super) unsafe fn release(start: *mut u8, _len: usize) {
+        // SAFETY: by the caller's contract; MEM_RELEASE takes size 0 and frees the whole region
+        // VirtualAlloc reserved at `start`, committed pages included.
+        let r = unsafe { VirtualFree(start.cast(), 0, MEM_RELEASE) };
+        debug_assert_ne!(r, 0, "VirtualFree failed: error {}", super::errno());
+    }
+
+    pub(super) fn page_size() -> usize {
+        // SAFETY: SYSTEM_INFO is plain data, valid all-zero; GetSystemInfo only writes it.
+        let info = unsafe {
+            let mut info: SYSTEM_INFO = std::mem::zeroed();
+            GetSystemInfo(&mut info);
+            info
+        };
+        usize::try_from(info.dwPageSize)
+            .ok()
+            .filter(|&p| p > 0)
+            .unwrap_or(4096)
+    }
 }
 
 /// One anonymous private mapping: `len` bytes (whole pages) from `start`, of which the first
@@ -142,32 +295,8 @@ impl Region {
         if len > isize::MAX as usize {
             return Err(ReserveError::TooLarge);
         }
-        let access = if MIRI {
-            libc::PROT_READ | libc::PROT_WRITE
-        } else {
-            libc::PROT_NONE
-        };
-        // SAFETY: an anonymous private mapping at an address of the kernel's choosing, with no
-        // access rights, so touching it before ensure_writable faults (which is the point) —
-        // except under Miri, where it is accessible at once (see MIRI). It aliases nothing. The
-        // arguments are valid for mmap(2).
-        let p = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                access,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if p == libc::MAP_FAILED {
-            return Err(ReserveError::Refused {
-                bytes: len,
-                errno: errno(),
-            });
-        }
-        let start = NonNull::new(p.cast::<u8>()).expect("mmap returned null without MAP_FAILED");
+        let start =
+            os::reserve(len, MIRI).map_err(|errno| ReserveError::Refused { bytes: len, errno })?;
         Ok(Region {
             start,
             len,
@@ -197,20 +326,10 @@ impl Region {
         // advance by whole chunks, never past the reservation
         let want = upto.div_ceil(CHUNK).saturating_mul(CHUNK).min(self.len);
         if !MIRI {
-            // SAFETY: [start + have, start + want) lies inside this mapping (want <= len), is
+            // SAFETY: [start + have, start + want) lies inside this mapping (want <= len) and is
             // page-aligned at both ends (have and want are multiples of CHUNK or equal len, all
-            // multiples of the page size), and making our own anonymous pages accessible affects
-            // no other memory.
-            let r = unsafe {
-                libc::mprotect(
-                    self.start.as_ptr().add(have).cast(),
-                    want - have,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                )
-            };
-            if r != 0 {
-                return Err(errno());
-            }
+            // multiples of the page size).
+            unsafe { os::commit(self.start.as_ptr().add(have), want - have)? };
         }
         self.writable.store(want, Ordering::Relaxed);
         Ok(())
@@ -222,15 +341,12 @@ impl Drop for Region {
         // SAFETY: start/len are exactly the mapping reserve made; it is unmapped once, here,
         // when the last owner (the AppendVec, dropped after every Reader and the Writer, which
         // hold Arcs to it) goes.
-        let r = unsafe { libc::munmap(self.start.as_ptr().cast(), self.len) };
-        debug_assert_eq!(r, 0, "munmap failed: errno {}", errno());
+        unsafe { os::release(self.start.as_ptr(), self.len) };
     }
 }
 
 fn page_size() -> usize {
-    // SAFETY: sysconf has no preconditions.
-    let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    usize::try_from(p).ok().filter(|&p| p > 0).unwrap_or(4096)
+    os::page_size()
 }
 
 fn errno() -> i32 {

@@ -1,5 +1,6 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified: windows-sys for Windows support.
 
 # AnTT. Workspace root.
 # Start at README.md (one screen); everything longer is under docs/.
@@ -29,6 +30,10 @@ publish = false
 # antt-terms reaches libc only through that crate; antt-process-sys (the antt binary's) uses it too, and antt-judge
 # (docs/kernel/judge.md) and antt-values for their own reservations.
 libc = "0.2"
+# windows-sys: on Windows only, what libc gives on unix: VirtualAlloc/VirtualFree for the same
+# reservations, GetSystemInfo for the page size, and the process calls of antt-process-sys.
+# Declarations only (no code of its own runs); one feature per API family a crate uses.
+windows-sys = "0.61.2"
 # mimalloc: the `antt` binary's global allocator. Never a dependency of antt-terms or of a kernel. Built
 # with `no_thp`: mimalloc does not ask the kernel for transparent huge pages on its arenas, so
 # no antt thread ever runs the kernel's memory compaction to get one
